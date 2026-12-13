@@ -13,7 +13,7 @@ from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from .api import (
     WiimWakeUpLightApi,
     WiimWakeUpLightConnectionError,
-    WiimWakeUpLightInvalidResponse,
+    WiimWakeUpLightError,
     WiimWakeUpLightUnsupportedDevice,
 )
 from .const import DOMAIN
@@ -48,7 +48,7 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "cannot_connect"
                 except WiimWakeUpLightUnsupportedDevice:
                     errors["base"] = "not_supported"
-                except WiimWakeUpLightInvalidResponse:
+                except WiimWakeUpLightError:
                     errors["base"] = "invalid_response"
                 else:
                     await self.async_set_unique_id(description.udn)
@@ -77,7 +77,7 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
             description = await self._async_probe(host)
         except WiimWakeUpLightUnsupportedDevice:
             return self.async_abort(reason="not_supported")
-        except (WiimWakeUpLightConnectionError, WiimWakeUpLightInvalidResponse):
+        except WiimWakeUpLightError:
             return self.async_abort(reason="cannot_connect")
 
         await self.async_set_unique_id(description.udn)
@@ -121,7 +121,7 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "cannot_connect"
                 except WiimWakeUpLightUnsupportedDevice:
                     errors["base"] = "not_supported"
-                except WiimWakeUpLightInvalidResponse:
+                except WiimWakeUpLightError:
                     errors["base"] = "invalid_response"
                 else:
                     await self.async_set_unique_id(description.udn)
@@ -141,8 +141,8 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def _async_probe(self, host: str) -> WiimWakeUpLightDescription:
-        """Probe one host with the session that accepts only this local TLS device."""
-        session = async_get_clientsession(self.hass, verify_ssl=False)
+        """Check the selected host through the local light API."""
+        session = async_get_clientsession(self.hass)
         return await WiimWakeUpLightApi(session, host).async_probe()
 
 

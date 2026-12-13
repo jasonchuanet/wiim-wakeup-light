@@ -3,12 +3,8 @@
 from datetime import timedelta
 from typing import Final
 
-from homeassistant.const import Platform
-
 DOMAIN: Final = "wiim_wakeup_light"
 OFFICIAL_WIIM_DOMAIN: Final = "wiim"
-
-PLATFORMS: Final = [Platform.LIGHT]
 
 UPNP_PORT: Final = 49152
 DESCRIPTION_PATH: Final = "/description.xml"
@@ -21,7 +17,8 @@ SUBSCRIPTION_TIMEOUT: Final = timedelta(seconds=300)
 SUBSCRIPTION_RETRY_SECONDS: Final = 30.0
 SUBSCRIPTION_RENEWAL_MARGIN_SECONDS: Final = 60.0
 FALLBACK_POLL_INTERVAL: Final = timedelta(seconds=60)
-COMMAND_REFRESH_DELAY_SECONDS: Final = 1.5
+HTTP_POLL_INTERVAL: Final = timedelta(seconds=15)
+READBACK_RETRY_SECONDS: Final = 0.25
 
 PROJECT_IDENTIFIER: Final = "WiiM_Light"
 

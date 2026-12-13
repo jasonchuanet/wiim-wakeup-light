@@ -49,6 +49,19 @@ def test_parse_live_device_identity_and_event_url() -> None:
     )
 
 
+def test_https_identity_matches_original_xml_entry() -> None:
+    from_status = parse_device_description(None, STATUS, "192.0.2.1")
+    from_xml = parse_device_description(DESCRIPTION_XML, STATUS, "192.0.2.1")
+    assert from_status.udn == from_xml.udn
+
+
+def test_status_udn_takes_precedence_over_short_uuid() -> None:
+    status = {**STATUS, "upnp_uuid": "uuid:explicit", "DeviceName": "Bedroom"}
+    description = parse_device_description(None, status, "192.0.2.1")
+    assert description.udn == "uuid:explicit"
+    assert description.name == "Bedroom"
+
+
 def test_known_event_url_is_fallback_when_service_is_missing() -> None:
     description = parse_device_description(
         "<root><device><UDN>uuid:test</UDN></device></root>",

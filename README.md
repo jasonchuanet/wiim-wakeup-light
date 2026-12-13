@@ -1,103 +1,101 @@
 # WiiM Wake-up Light for Home Assistant
 
-This HACS custom integration exposes the lamp in a **WiiM Wake-up Light** as a
-native Home Assistant `light` entity. It is deliberately focused on lighting:
-it does not add another media player or change alarms, routines, playback,
-sleep timers, or clock settings.
+This custom integration adds one `light` entity for each WiiM Wake-up Light. It uses local HTTPS for control and state. No cloud account or API key is necessary.
 
-## Features
+The integration leaves these functions to the device or the WiiM app.
 
-- Local-only power, brightness, and RGB control.
-- All 15 built-in light modes exposed as effects.
-- Local UPnP `LightManager:1` push updates for physical and companion-app
-  changes.
-- A conservative 60-second poll for availability, reboot recovery, and
-  operation when the callback is unreachable.
-- Automatic `_linkplay._tcp.local.` discovery plus manual host entry.
-- Stable UDN-based config and entity IDs, with discovered address updates.
-- Device-registry association with the official Home Assistant WiiM
-  integration, so the light joins the existing WiiM device card when present.
-- Diagnostic output with host, UDN, UUID, and MAC address redacted.
+- Audio playback
+- Alarms and routines
+- Sleep timers
+- Clock and ambient light controls
 
 ## Installation
 
-### HACS custom repository
-
-After this directory is published as its own GitHub repository:
+### HACS
 
 1. Open HACS in Home Assistant.
-2. Add the repository URL as a custom repository in the **Integration**
-   category.
-3. Install **WiiM Wake-up Light** and restart Home Assistant.
+2. Add [this repository](https://github.com/jasonchuanet/wiim-wakeup-light) as a custom repository in the **Integration** category.
+3. Install **WiiM Wake-up Light**.
+4. Restart Home Assistant.
 
-### Manual
+### Manual installation
 
-Copy `custom_components/wiim_wakeup_light` into the `custom_components`
-directory under your Home Assistant configuration directory, then restart
-Home Assistant.
+1. Copy `custom_components/wiim_wakeup_light` into the `custom_components` directory of your Home Assistant configuration.
+2. Restart Home Assistant.
 
-## Configuration
+### First setup
 
-Open **Settings → Devices & services → Add integration**, select
-**WiiM Wake-up Light**, and enter the lamp's local IP address or host name. A
-compatible Zeroconf discovery can also prompt for confirmation automatically.
+1. Open **Settings → Devices & services → Add integration**.
+2. Select **WiiM Wake-up Light**.
+3. Enter the local IP address or host name of the lamp.
 
-The flow verifies all of the following before creating an entry:
+The integration also supports discovery through `_linkplay._tcp.local.` on the local network. For an existing entry, **Reconfigure** accepts a new address for the same device.
 
-- `getStatusEx` advertises `project: WiiM_Light` or `LightApiVersion`.
-- The local HTTPS light API returns a valid `getLightInfo` response.
-- The UPnP device description supplies a stable UDN.
+## Light controls
 
-The light API uses HTTPS with the lamp's self-signed certificate. Certificate
-verification is disabled only on the Home Assistant client session selected
-for this local device API; no cloud credentials or authentication are used.
+| Home Assistant request | Device behavior |
+| --- | --- |
+| Turn on | The lamp restores its previous mode. |
+| Turn off or set brightness to zero | The integration sends only the power-off command before the state check. |
+| Set brightness | The integration converts 1–255 to 1–100%. If the lamp is off, the power command comes first. |
+| Set RGB | The integration reads the current brightness. It applies the color and restores that level if it is positive. |
+| Set RGB and brightness | The color command comes first. The requested brightness takes precedence over the stored level. |
+| Set RGB and an effect | RGB takes precedence. The lamp selects **My favorite**. |
+| Select an effect | The integration uses the mode ID from the companion app. An explicit brightness value applies last. |
 
-## Behavior notes
+The integration processes one request at a time for each lamp. A final `getLightInfo` read supplies the state to Home Assistant. A push event between two commands cannot cancel that read.
 
-The lamp resets brightness to 100% whenever RGB is set. To preserve the
-requested final brightness, this integration always sends effect first, RGB
-second, and brightness last. Turning the light off sends only `setLightOn:0`.
+If the reported value differs from the request, the integration reads the state once more after 250 ms. It does not repeat the write. If the difference persists, the entity shows the reported state and the action returns an error.
 
-UPnP callbacks use a small local HTTP listener selected from Home Assistant's
-route to the lamp. Multiple lamps on the same Home Assistant network interface
-share one callback listener. Subscription renewal occurs before the device's
-reported expiry; a failed renewal is retried without turning an otherwise
-pollable light unavailable.
+## Local protocol
 
-## Supported effects
+The device uses a self-signed certificate on TCP port 443. The integration disables certificate verification only for the lamp API requests. It rejects redirects.
 
-Reading, Night, Unwind, Energize, Relax, Restore, Rainbow, Fireworks, Deep
-Ocean, Forest, Music, Meditation, My favorite, Sunrise, and Sunset.
+| Operation | HTTPS method and path | Form body |
+| --- | --- | --- |
+| Identity | `GET /httpapi.asp?command=getStatusEx` | — |
+| State | `GET /httpapi.asp?command=getLightInfo` | — |
+| Power | `POST /httpapi.asp?path=wakeuplight` | `command=setLightOn:1` or `command=setLightOn:0` |
+| Brightness | `GET /httpapi.asp?command=setLightBrightness:42` | — |
+| RGB | `POST /httpapi.asp?path=wakeuplight` | `command=setLightDisplayColor:0001ff` |
+| Restore mode | `POST /httpapi.asp?path=wakeuplight` | `command=enterLightMode:6:speed:10:duration:1:style:1` |
 
-The companion-app defaults `speed:10`, `duration:1`, and `style:1` are used for
-every effect because the accepted ranges and semantics are not yet documented.
+The firmware expects literal colons in the form body. It can reject `%3A` with `unknown command`. The RGB field contains six hexadecimal digits without a prefix.
+
+A top-level `state` of zero means success. The power value comes from `params.light_on`. The client reads JSON even if the device omits the JSON content type.
+
+### Observations from a WiiM Wake-up Light
+
+Tests on firmware `Linkplay.4.6.824755` with light API 1.2 used the installed 0.1.2 integration. Home Assistant reported these results.
+
+| Test | Reported result |
+| --- | --- |
+| RGB (255, 220, 186) and 87% | The lamp reported the requested color at 87%. |
+| Brightness at the lower limit | The lamp reported 1%. |
+| Brightness only from off | The lamp turned on at 86%. |
+| Color only in **My favorite** at 81% | The new color retained 81%. |
+| **My favorite** at 74%, then **Restore**, then RGB only | **Restore** used 100%. The next color recalled 74%. |
+
+The results indicate that modes can retain separate levels. A color change can recall a different level before the final brightness command. The integration cannot guarantee a transition without a brief change in brightness.
+
+The app defines 15 mode IDs. The tests above cover **Restore** and **My favorite**. Other modes and the effect parameters need separate device tests.
+
+### Device identity and optional UPnP
+
+Setup checks for `project: WiiM_Light` or `LightApiVersion` and a valid light response. The integration prefers `upnp_uuid` from `getStatusEx`. It can also derive the original device identifier from the 24-digit LinkPlay UUID. Only devices without either identifier need `description.xml` for identification.
+
+The integration uses the same device identifier as the official WiiM integration. It adds no media player.
+
+The integration polls every 15 seconds without a push subscription. With an active subscription, it uses a 60-second recovery interval. The optional `LightManager` service uses TCP port 49152 and a local callback listener. A subscription failure does not block HTTPS control.
 
 ## Development
 
-The test suite covers payload tolerance, result-code semantics, brightness and
-RGB conversions, command ordering, effect IDs, real nested `LastChange`
-parsing, device identification, subscription renewal, failed renewal, retry,
-and unload cleanup.
+The tests use Python 3.14 and Home Assistant 2026.12.2. They use a simulated lamp and require no access to a physical device.
 
 ```bash
-uv run --group test pytest
+uv run --group test python -m pytest
 uv run --group test ruff check .
 ```
-
-Hassfest and HACS validation workflows are included. Brand assets are ignored
-by the HACS workflow until this integration is published and added to the Home
-Assistant brands repository.
-
-## Scope and known unknowns
-
-This first release intentionally does not expose alarm, routine, clock,
-ambient-light, sleep-timer, or media-player commands. Firmware behavior at an
-incoming brightness value of zero, and the exact effect tuning parameter
-ranges, still need broader device validation.
-
-The protocol implementation is based on owner-authorized local testing and
-companion-app inspection summarized in the project handoff document; it is not
-an official published WiiM API.
 
 ## License
 

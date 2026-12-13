@@ -116,6 +116,7 @@ class WiimWakeUpLightSubscription:
         self._service: UpnpService | None = None
         self._sid: str | None = None
         self._next_renewal_seconds = SUBSCRIPTION_RETRY_SECONDS
+        self._start_task: asyncio.Task[bool] | None = None
         self._renewal_task: asyncio.Task[None] | None = None
         self._start_lock = asyncio.Lock()
         self._stopped = False
@@ -124,6 +125,20 @@ class WiimWakeUpLightSubscription:
     def active(self) -> bool:
         """Return whether a subscription SID is currently active."""
         return self._sid is not None
+
+    @callback
+    def async_schedule_start(self) -> None:
+        """Keep subscription setup and retries off the HTTPS control path."""
+        if self._stopped or any(
+            task is not None and not task.done()
+            for task in (self._start_task, self._renewal_task)
+        ):
+            return
+        self._start_task = self._entry.async_create_background_task(
+            self._hass,
+            self.async_start(),
+            name=f"{self._entry.title} LightManager setup",
+        )
 
     async def async_start(self) -> bool:
         """Start eventing without making polling setup depend on it."""
@@ -146,9 +161,8 @@ class WiimWakeUpLightSubscription:
                 ValueError,
             ) as err:
                 self._sid = None
-                _LOGGER.warning(
-                    "Unable to enable push updates for WiiM Wake-up Light at %s; "
-                    "falling back to polling: %s",
+                _LOGGER.debug(
+                    "Push updates failed for %s. HTTPS remains active. Error: %s",
                     self._host,
                     err,
                 )
@@ -160,13 +174,6 @@ class WiimWakeUpLightSubscription:
                     name=f"{self._entry.title} LightManager subscription",
                 )
             return self.active
-
-    async def async_ensure_started(self) -> None:
-        """Retry callback setup after a prior bind or routing failure."""
-        if self._stopped:
-            return
-        if self._renewal_task is None or self._renewal_task.done():
-            await self.async_start()
 
     async def _async_prepare_service(self) -> None:
         """Load the advertised proprietary service from description.xml."""
@@ -212,7 +219,7 @@ class WiimWakeUpLightSubscription:
                 sid, timeout = await event_handler.async_resubscribe(
                     self._sid, timeout=SUBSCRIPTION_TIMEOUT
                 )
-        except (KeyError, UpnpError) as err:
+        except (KeyError, UpnpError, aiohttp.ClientError, OSError) as err:
             self._sid = None
             _LOGGER.debug(
                 "LightManager subscription renewal failed for %s: %s",
@@ -252,6 +259,11 @@ class WiimWakeUpLightSubscription:
     async def async_stop(self) -> None:
         """Cancel renewal, unsubscribe, and release the callback server."""
         self._stopped = True
+        if self._start_task is not None:
+            self._start_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._start_task
+            self._start_task = None
         if self._renewal_task is not None:
             self._renewal_task.cancel()
             with suppress(asyncio.CancelledError):
