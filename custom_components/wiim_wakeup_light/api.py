@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from html import unescape
 from json import JSONDecodeError
 from typing import Any
 from urllib.parse import urljoin, urlparse
+from uuid import UUID
 
 import aiohttp
 from defusedxml import ElementTree as DET
@@ -64,7 +65,7 @@ class LightCommand:
     """One ordered command in a Home Assistant turn-on request."""
 
     kind: CommandKind
-    value: object
+    value: str | tuple[int, int, int] | int | bool
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -112,23 +113,51 @@ def format_rgb_hex(rgb_color: tuple[int, int, int]) -> str:
 
 def build_turn_on_commands(
     *,
+    current: WiimWakeUpLightState | None = None,
     effect: str | None = None,
     rgb_color: tuple[int, int, int] | None = None,
     brightness: int | None = None,
 ) -> list[LightCommand]:
     """Build commands in the order required to preserve final brightness."""
+    if brightness == 0:
+        return [LightCommand(CommandKind.POWER, False)]
+
     commands: list[LightCommand] = []
-    if effect is not None:
-        commands.append(LightCommand(CommandKind.EFFECT, effect))
     if rgb_color is not None:
+        # RGB selects "My favorite". A separate mode change serves no purpose.
+        format_rgb_hex(rgb_color)
         commands.append(LightCommand(CommandKind.RGB, rgb_color))
+        # The lamp can recall a different level for each mode. Keep the
+        # previous level for a color-only request, even across a mode change.
+        if brightness is None and current and current.brightness_percent:
+            commands.append(
+                LightCommand(CommandKind.BRIGHTNESS, current.brightness_percent)
+            )
+    elif effect is not None:
+        commands.append(LightCommand(CommandKind.EFFECT, effect))
+    elif brightness is None or (current is not None and not current.is_on):
+        commands.append(LightCommand(CommandKind.POWER, True))
     if brightness is not None:
         commands.append(
             LightCommand(CommandKind.BRIGHTNESS, brightness_ha_to_percent(brightness))
         )
-    if not commands:
-        commands.append(LightCommand(CommandKind.POWER, True))
     return commands
+
+
+def matches_commands(state: WiimWakeUpLightState, commands: list[LightCommand]) -> bool:
+    """Check the requested power, brightness and color against getLightInfo."""
+    for command in commands:
+        if command.kind is CommandKind.POWER:
+            if state.is_on != command.value:
+                return False
+        elif not state.is_on:
+            return False
+        elif command.kind is CommandKind.BRIGHTNESS:
+            if state.brightness_percent != command.value:
+                return False
+        elif command.kind is CommandKind.RGB and state.rgb_color != command.value:
+            return False
+    return True
 
 
 def parse_light_state(payload: Any) -> WiimWakeUpLightState:
@@ -226,8 +255,10 @@ def parse_last_change(last_change: str) -> WiimWakeUpLightState | None:
         return None
 
 
-def _first_text(parent: DET.Element, name: str) -> str | None:
+def _first_text(parent: DET.Element | None, name: str) -> str | None:
     """Find the first namespace-agnostic element text."""
+    if parent is None:
+        return None
     for element in parent.iter():
         if element.tag.rsplit("}", 1)[-1] == name and element.text:
             value = element.text.strip()
@@ -236,14 +267,25 @@ def _first_text(parent: DET.Element, name: str) -> str | None:
     return None
 
 
+def _status_udn(status: dict[str, Any]) -> str | None:
+    """Resolve the same device identifier with or without port 49152."""
+    if udn := _string_or_none(status.get("upnp_uuid")):
+        return "uuid:" + udn.removeprefix("uuid:")
+    if not (raw := _string_or_none(status.get("uuid"))):
+        return None
+    raw = raw.removeprefix("uuid:")
+    # The 24-digit LinkPlay UUID omits the final repeat of its first 8 digits.
+    if re.fullmatch(r"[0-9a-fA-F]{24}", raw):
+        raw += raw[:8]
+    if re.fullmatch(r"[0-9a-fA-F]{32}", raw):
+        raw = str(UUID(hex=raw)).upper()
+    return f"uuid:{raw}"
+
+
 def parse_device_description(
-    xml_text: str, status: dict[str, Any], host: str
+    xml_text: str | None, status: dict[str, Any], host: str
 ) -> WiimWakeUpLightDescription:
-    """Combine UPnP description and getStatusEx into stable device metadata."""
-    try:
-        root = DET.fromstring(xml_text)
-    except (DET.ParseError, ValueError) as err:
-        raise WiimWakeUpLightInvalidResponse("Invalid UPnP device description") from err
+    """Read device metadata from getStatusEx and optional UPnP XML."""
 
     project = status.get("project")
     api_version = status.get("LightApiVersion")
@@ -252,9 +294,14 @@ def parse_device_description(
             "LinkPlay device does not advertise WiiM Wake-up Light support"
         )
 
+    try:
+        root = DET.fromstring(xml_text) if xml_text is not None else None
+    except (DET.ParseError, ValueError) as err:
+        raise WiimWakeUpLightInvalidResponse("Invalid UPnP device description") from err
+
     description_url = f"http://{_url_host(host)}:{UPNP_PORT}{DESCRIPTION_PATH}"
     event_sub_url: str | None = None
-    for service in root.iter():
+    for service in root.iter() if root is not None else ():
         if service.tag.rsplit("}", 1)[-1] != "service":
             continue
         service_id = _first_text(service, "serviceId")
@@ -272,10 +319,8 @@ def parse_device_description(
     if event_sub_url is None:
         event_sub_url = f"http://{_url_host(host)}:{UPNP_PORT}{LIGHT_EVENT_PATH}"
 
-    udn = _first_text(root, "UDN") or _string_or_none(status.get("upnp_uuid"))
+    udn = _first_text(root, "UDN") or _status_udn(status)
     raw_uuid = _string_or_none(status.get("uuid"))
-    if not udn and raw_uuid:
-        udn = f"uuid:{raw_uuid}"
     if not udn:
         raise WiimWakeUpLightInvalidResponse("Device did not provide a stable UDN")
 
@@ -283,9 +328,10 @@ def parse_device_description(
     name = (
         _first_text(root, "friendlyName")
         or _string_or_none(status.get("DeviceName"))
+        or _string_or_none(status.get("deviceName"))
         or "WiiM Wake-up Light"
     )
-    manufacturer = _first_text(root, "manufacturer") or "WiiM"
+    manufacturer = _first_text(root, "manufacturer") or "Linkplay Technology Inc."
     model = (
         _first_text(root, "modelName")
         or _first_text(root, "modelDescription")
@@ -331,6 +377,8 @@ class WiimWakeUpLightApi:
     async def async_get_light_info(self) -> WiimWakeUpLightState:
         """Fetch complete current lamp state."""
         payload = await self._async_get_json("getLightInfo")
+        if not isinstance(payload, dict) or "params" not in payload:
+            raise WiimWakeUpLightInvalidResponse("getLightInfo returned no params")
         return parse_light_state(payload)
 
     async def async_get_status(self) -> dict[str, Any]:
@@ -338,12 +386,14 @@ class WiimWakeUpLightApi:
         payload = await self._async_get_json("getStatusEx")
         if not isinstance(payload, dict):
             raise WiimWakeUpLightInvalidResponse("getStatusEx is not an object")
-        if isinstance(payload.get("params"), dict):
+        if "params" in payload:
             result_code = _coerce_int(payload.get("state"))
             if result_code != 0:
                 raise WiimWakeUpLightInvalidResponse(
                     f"getStatusEx returned API result {payload.get('state')!r}"
                 )
+            if not isinstance(payload["params"], dict):
+                raise WiimWakeUpLightInvalidResponse("Invalid getStatusEx params")
             return payload["params"]
         return payload
 
@@ -351,25 +401,51 @@ class WiimWakeUpLightApi:
         """Fetch the UPnP device description."""
         return await self._async_request_text("GET", self.description_url)
 
-    async def async_probe(self) -> WiimWakeUpLightDescription:
-        """Validate a host and return its device description."""
-        status, xml_text, _ = await asyncio.gather(
-            self.async_get_status(),
-            self.async_get_description(),
-            self.async_get_light_info(),
-        )
+    async def async_get_identity(self) -> WiimWakeUpLightDescription:
+        """Use HTTPS for identity unless the firmware omits both identifiers."""
+        status = await self.async_get_status()
+        xml_text = None
+        if not _status_udn(status) and (
+            status.get("project") == PROJECT_IDENTIFIER or status.get("LightApiVersion")
+        ):
+            xml_text = await self.async_get_description()
         return parse_device_description(xml_text, status, self.host)
+
+    async def async_probe(self) -> WiimWakeUpLightDescription:
+        """Check identity and light state before the config flow adds the lamp."""
+        description = await self.async_get_identity()
+        await self.async_get_light_info()
+        return description
+
+    async def async_execute(self, commands: list[LightCommand]) -> None:
+        """Send one ordered group of lamp commands."""
+        for command in commands:
+            value = command.value
+            if command.kind is CommandKind.POWER:
+                await self.async_set_power(is_on=bool(value))
+            elif command.kind is CommandKind.RGB:
+                assert isinstance(value, tuple)
+                await self.async_set_rgb(value)
+            elif command.kind is CommandKind.BRIGHTNESS:
+                assert isinstance(value, int)
+                await self.async_set_brightness(value)
+            else:
+                assert isinstance(value, str)
+                await self.async_set_effect(value)
 
     async def async_set_power(self, *, is_on: bool) -> None:
         """Turn the lamp on or off."""
         await self._async_post_command(f"setLightOn:{1 if is_on else 0}")
 
     async def async_set_brightness(self, percent: int) -> None:
-        """Set brightness using the lamp's GET command."""
+        """Use the power command for zero and the GET command for positive levels."""
+        if percent == 0:
+            await self.async_set_power(is_on=False)
+            return
         await self._async_get_command(f"setLightBrightness:{_clamp(percent, 1, 100)}")
 
     async def async_set_rgb(self, rgb_color: tuple[int, int, int]) -> None:
-        """Set RGB color, which also turns on and resets brightness to 100%."""
+        """Select My favorite and its stored brightness with a new color."""
         await self._async_post_command(
             f"setLightDisplayColor:{format_rgb_hex(rgb_color)}"
         )
@@ -402,19 +478,20 @@ class WiimWakeUpLightApi:
             data=f"command={command}",
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        try:
-            payload = json.loads(text)
-        except JSONDecodeError as err:
-            raise WiimWakeUpLightInvalidResponse(
-                f"Command {command} returned invalid JSON"
-            ) from err
-        self._validate_command_result(payload, command)
+        self._validate_command_result(self._decode_json(text, command), command)
 
     async def _async_get_json(self, command: str) -> Any:
         """Fetch and explicitly decode JSON regardless of Content-Type."""
         text = await self._async_request_text(
             "GET", self._command_url, params={"command": command}
         )
+        return self._decode_json(text, command)
+
+    @staticmethod
+    def _decode_json(text: str, command: str) -> Any:
+        """Distinguish a firmware rejection from a malformed response."""
+        if text.strip().lower() == "unknown command":
+            raise WiimWakeUpLightCommandError(f"The lamp rejected {command}")
         try:
             return json.loads(text)
         except JSONDecodeError as err:
@@ -424,6 +501,9 @@ class WiimWakeUpLightApi:
 
     async def _async_request_text(self, method: str, url: str, **kwargs: Any) -> str:
         """Perform one local request with redirects disabled."""
+        if url.startswith("https://"):
+            # The device uses a self-signed certificate. Keep the HA session intact.
+            kwargs["ssl"] = False
         try:
             async with self._session.request(
                 method,
@@ -433,7 +513,13 @@ class WiimWakeUpLightApi:
                 **kwargs,
             ) as response:
                 response.raise_for_status()
-                return await response.text()
+                if response.status != 200:
+                    raise WiimWakeUpLightInvalidResponse(
+                        f"The lamp returned HTTP {response.status}"
+                    )
+                return await response.text(encoding="utf-8")
+        except UnicodeError as err:
+            raise WiimWakeUpLightInvalidResponse("Invalid UTF-8 from the lamp") from err
         except (aiohttp.ClientError, TimeoutError) as err:
             raise WiimWakeUpLightConnectionError(
                 f"Unable to communicate with WiiM Wake-up Light at {self.host}"
@@ -443,6 +529,4 @@ class WiimWakeUpLightApi:
     def _validate_command_result(payload: Any, command: str) -> None:
         """Validate the result code returned by a mutating command."""
         if not isinstance(payload, dict) or _coerce_int(payload.get("state")) != 0:
-            raise WiimWakeUpLightCommandError(
-                f"Command {command} failed with response {payload!r}"
-            )
+            raise WiimWakeUpLightCommandError(f"The lamp did not accept {command}")

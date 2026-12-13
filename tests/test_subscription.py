@@ -129,3 +129,30 @@ async def test_failed_renewal_drops_sid_then_resubscribes() -> None:
 )
 def test_renewal_happens_before_expiration(timeout: float, expected: float) -> None:
     assert _renewal_delay(timeout) == expected
+
+
+async def test_optional_start_is_single_and_cancels_on_unload(monkeypatch) -> None:
+    entry = FakeEntry()
+    manager = FakeManager(FakeEventHandler())
+    subscription = WiimWakeUpLightSubscription(
+        SimpleNamespace(),
+        entry,
+        manager,
+        "192.0.2.1",
+        "http://192.0.2.1:49152/description.xml",
+        lambda state: None,
+    )
+    started = asyncio.Event()
+
+    async def prepare() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(subscription, "_async_prepare_service", prepare)
+    subscription.async_schedule_start()
+    subscription.async_schedule_start()
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await subscription.async_stop()
+    assert len(entry.tasks) == 1
+    assert entry.tasks[0].cancelled()
+    assert not subscription.active

@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 
 from . import WiimWakeUpLightConfigEntry
 
-TO_REDACT = {CONF_HOST, "uuid", "udn", "mac_address"}
+TO_REDACT = {CONF_HOST, "uuid", "udn", "unique_id", "mac_address"}
 
 
 async def async_get_config_entry_diagnostics(
@@ -33,7 +33,7 @@ async def async_get_config_entry_diagnostics(
                 "light_api_version": runtime.description.light_api_version,
                 "mac_address": runtime.description.mac_address,
             },
-            "push_active": runtime.subscription.active,
+            "push_active": bool(runtime.subscription and runtime.subscription.active),
             "coordinator_last_update_success": runtime.coordinator.last_update_success,
             "state": {
                 "is_on": state.is_on,

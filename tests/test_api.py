@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 
 from custom_components.wiim_wakeup_light.api import (
     CommandKind,
     WiimWakeUpLightApi,
     WiimWakeUpLightCommandError,
+    WiimWakeUpLightConnectionError,
     WiimWakeUpLightInvalidResponse,
+    WiimWakeUpLightUnsupportedDevice,
     brightness_ha_to_percent,
     brightness_percent_to_ha,
     build_turn_on_commands,
@@ -19,6 +24,8 @@ from custom_components.wiim_wakeup_light.api import (
 
 
 class FakeResponse:
+    status = 200
+
     def __init__(self, body: str) -> None:
         self._body = body
 
@@ -31,7 +38,8 @@ class FakeResponse:
     def raise_for_status(self) -> None:
         return None
 
-    async def text(self) -> str:
+    async def text(self, *, encoding: str) -> str:
+        assert encoding == "utf-8"
         return self._body
 
 
@@ -106,17 +114,21 @@ def test_rgb_validation() -> None:
         format_rgb_hex((0, -1, 256))
 
 
-def test_turn_on_command_order_preserves_final_brightness() -> None:
+def test_rgb_overrides_effect_and_brightness_is_last() -> None:
     commands = build_turn_on_commands(
         effect="Sunrise", rgb_color=(255, 159, 122), brightness=128
     )
 
     assert [command.kind for command in commands] == [
-        CommandKind.EFFECT,
         CommandKind.RGB,
         CommandKind.BRIGHTNESS,
     ]
     assert commands[-1].value == 50
+
+
+def test_effect_without_rgb_still_precedes_brightness() -> None:
+    commands = build_turn_on_commands(effect="Restore", brightness=128)
+    assert [c.kind for c in commands] == [CommandKind.EFFECT, CommandKind.BRIGHTNESS]
 
 
 def test_plain_turn_on_uses_power_command() -> None:
@@ -138,9 +150,7 @@ async def test_effect_and_rgb_wire_commands_keep_literal_colons() -> None:
     assert session.requests[0][2]["headers"] == {
         "Content-Type": "application/x-www-form-urlencoded"
     }
-    assert session.requests[1][2]["data"] == (
-        "command=setLightDisplayColor:0001ff"
-    )
+    assert session.requests[1][2]["data"] == ("command=setLightDisplayColor:0001ff")
 
 
 @pytest.mark.asyncio
@@ -157,3 +167,112 @@ async def test_nonzero_command_result_is_an_error() -> None:
 
     with pytest.raises(WiimWakeUpLightCommandError):
         await api.async_set_power(is_on=False)
+
+
+async def test_https_probe_and_wire_format_without_upnp() -> None:
+    """Inspect the actual URLs and POST payloads that aiohttp prepares."""
+    replies = iter(
+        [
+            {"project": "WiiM_Light", "uuid": "11223344556677889900AABB"},
+            {"state": "0", "params": {"light_on": 0}},
+            {"state": 0},
+            {"state": 0},
+            {"state": 0},
+            {"state": 0},
+        ]
+    )
+    sent = []
+
+    async def capture(request: aiohttp.ClientRequest, _handler: Any) -> Any:
+        assert request.ssl is False
+        assert request.url.scheme == "https"
+        assert request.url.host == "192.0.2.1"
+        assert request.url.port == 443
+        body = None
+        if request.method == "POST":
+            assert (
+                request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            )
+            body = request.body.decode()
+        sent.append((request.method, request.url.raw_path_qs, body))
+        response = MagicMock(spec=aiohttp.ClientResponse, status=200, connection=None)
+        response._raw_cookie_headers = ()
+        response.__aenter__.return_value = response
+        response.text.return_value = json.dumps(next(replies))
+        return response
+
+    async with aiohttp.ClientSession(middlewares=(capture,)) as session:
+        api = WiimWakeUpLightApi(session, "192.0.2.1")
+        description = await api.async_probe()
+        assert description.udn == "uuid:11223344-5566-7788-9900-AABB11223344"
+        await api.async_set_power(is_on=True)
+        await api.async_set_rgb((0, 1, 255))
+        await api.async_set_brightness(42)
+        await api.async_set_power(is_on=False)
+
+    post = "/httpapi.asp?path=wakeuplight"
+    assert sent == [
+        ("GET", "/httpapi.asp?command=getStatusEx", None),
+        ("GET", "/httpapi.asp?command=getLightInfo", None),
+        ("POST", post, "command=setLightOn:1"),
+        ("POST", post, "command=setLightDisplayColor:0001ff"),
+        ("GET", "/httpapi.asp?command=setLightBrightness:42", None),
+        ("POST", post, "command=setLightOn:0"),
+    ]
+
+
+async def test_probe_rejects_audio_device_before_light_requests() -> None:
+    session = FakeSession('{"project":"WiiM_Pro"}')
+    api = WiimWakeUpLightApi(session, "192.0.2.1")
+    with pytest.raises(WiimWakeUpLightUnsupportedDevice):
+        await api.async_probe()
+    assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"state":1,"params":{"light_on":1}}',
+        '{"params":{"light_on":1}}',
+        '{"state":0,"light_on":1}',
+        '{"state":0,"params":{"light_on":2}}',
+        '{"state":0,"params":null}',
+        "[]",
+    ],
+)
+async def test_reject_invalid_http_state(body: str) -> None:
+    api = WiimWakeUpLightApi(FakeSession(body), "192.0.2.1")
+    with pytest.raises(WiimWakeUpLightInvalidResponse):
+        await api.async_get_light_info()
+
+
+async def test_unknown_command_is_a_device_rejection() -> None:
+    api = WiimWakeUpLightApi(FakeSession("unknown command"), "192.0.2.1")
+    with pytest.raises(WiimWakeUpLightCommandError):
+        await api.async_set_rgb((1, 2, 3))
+
+
+async def test_direct_zero_percent_sends_power_off() -> None:
+    session = FakeSession('{"state":0}')
+    api = WiimWakeUpLightApi(session, "192.0.2.1")
+    await api.async_set_brightness(0)
+    assert len(session.requests) == 1
+    assert session.requests[0][0] == "POST"
+    assert session.requests[0][2]["data"] == "command=setLightOn:0"
+
+
+async def test_redirect_is_not_a_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(FakeResponse, "status", 302)
+    session = FakeSession('{"state":0}')
+    api = WiimWakeUpLightApi(session, "192.0.2.1")
+    with pytest.raises(WiimWakeUpLightInvalidResponse):
+        await api.async_set_power(is_on=True)
+    assert session.requests[0][2]["allow_redirects"] is False
+
+
+async def test_connection_timeout() -> None:
+    session = MagicMock()
+    session.request.side_effect = TimeoutError
+    api = WiimWakeUpLightApi(session, "192.0.2.1")
+    with pytest.raises(WiimWakeUpLightConnectionError):
+        await api.async_get_light_info()

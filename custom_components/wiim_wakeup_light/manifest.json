@@ -2,6 +2,7 @@
   "domain": "wiim_wakeup_light",
   "name": "WiiM Wake-up Light",
   "after_dependencies": ["upnp", "wiim"],
+  "categories": ["lighting.bulbs_lamps"],
   "codeowners": ["@jasonchuanet"],
   "config_flow": true,
   "dependencies": ["network"],
@@ -10,6 +11,6 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/jasonchuanet/wiim-wakeup-light/issues",
   "loggers": ["async_upnp_client"],
-  "version": "0.1.2",
+  "version": "0.2.0",
   "zeroconf": ["_linkplay._tcp.local."]
 }

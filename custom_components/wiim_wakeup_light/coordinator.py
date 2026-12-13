@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import WiimWakeUpLightApi, WiimWakeUpLightError
-from .const import COMMAND_REFRESH_DELAY_SECONDS, FALLBACK_POLL_INTERVAL
+from .api import (
+    WiimWakeUpLightApi,
+    WiimWakeUpLightCommandError,
+    WiimWakeUpLightError,
+    build_turn_on_commands,
+    matches_commands,
+)
+from .const import FALLBACK_POLL_INTERVAL, HTTP_POLL_INTERVAL, READBACK_RETRY_SECONDS
 from .models import WiimWakeUpLightState
 
 if TYPE_CHECKING:
@@ -22,7 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class WiimWakeUpLightCoordinator(DataUpdateCoordinator[WiimWakeUpLightState]):
-    """Coordinate push state and conservative recovery polling."""
+    """Use HTTPS for state and control, with optional push updates."""
 
     def __init__(
         self,
@@ -30,75 +35,85 @@ class WiimWakeUpLightCoordinator(DataUpdateCoordinator[WiimWakeUpLightState]):
         entry: ConfigEntry,
         api: WiimWakeUpLightApi,
     ) -> None:
-        """Initialize the coordinator."""
+        """Initialize one lock per lamp for reads and compound writes."""
         super().__init__(
             hass,
             _LOGGER,
             config_entry=entry,
             name=f"{entry.title} light",
-            update_interval=FALLBACK_POLL_INTERVAL,
+            update_interval=HTTP_POLL_INTERVAL,
             always_update=False,
         )
         self.api = api
-        self.entry = entry
         self.subscription: WiimWakeUpLightSubscription | None = None
-        self.push_sequence = 0
-        self._command_refresh_task: asyncio.Task[None] | None = None
+        self._io_lock = asyncio.Lock()
 
     async def _async_update_data(self) -> WiimWakeUpLightState:
-        """Poll complete state for availability and eventing recovery."""
-        try:
-            state = await self.api.async_get_light_info()
-        except WiimWakeUpLightError as err:
-            raise UpdateFailed(str(err)) from err
+        """Poll the lamp and retry optional push setup after recovery."""
+        async with self._io_lock:
+            try:
+                state = await self.api.async_get_light_info()
+            except WiimWakeUpLightError as err:
+                raise UpdateFailed(str(err)) from err
 
-        if self.subscription is not None and not self.subscription.active:
-            self.entry.async_create_background_task(
-                self.hass,
-                self.subscription.async_ensure_started(),
-                name=f"{self.entry.title} LightManager recovery",
-            )
+        if self.subscription is not None and self.subscription.active:
+            self.update_interval = FALLBACK_POLL_INTERVAL
+        else:
+            self.update_interval = HTTP_POLL_INTERVAL
+            if self.subscription is not None:
+                self.subscription.async_schedule_start()
         return state
 
     @callback
     def async_handle_push(self, state: WiimWakeUpLightState) -> None:
-        """Accept a successfully parsed push update."""
-        self.push_sequence += 1
-        self.async_set_updated_data(state)
-
-    @callback
-    def async_set_optimistic_state(
-        self, command_sequence: int, state: WiimWakeUpLightState
-    ) -> None:
-        """Publish a temporary UI state unless push already confirmed a command."""
-        if self.push_sequence == command_sequence:
+        """Ignore intermediate events until the final HTTPS read completes."""
+        if not self._io_lock.locked():
             self.async_set_updated_data(state)
 
-    @callback
-    def async_schedule_command_refresh(self, command_sequence: int) -> None:
-        """Poll only if no push update arrives shortly after a command."""
-        if self._command_refresh_task is not None:
-            self._command_refresh_task.cancel()
-        self._command_refresh_task = self.entry.async_create_background_task(
-            self.hass,
-            self._async_refresh_if_push_missing(command_sequence),
-            name=f"{self.entry.title} post-command light refresh",
-        )
+    async def _async_read_state(self) -> WiimWakeUpLightState:
+        """Mark the entity unavailable if a command state check fails."""
+        try:
+            return await self.api.async_get_light_info()
+        except WiimWakeUpLightError as err:
+            self.async_set_update_error(err)
+            raise
 
-    async def _async_refresh_if_push_missing(self, command_sequence: int) -> None:
-        """Reconcile optimistic state when eventing is delayed or unavailable."""
-        await asyncio.sleep(COMMAND_REFRESH_DELAY_SECONDS)
-        if self.push_sequence == command_sequence:
-            await self.async_request_refresh()
+    async def async_control(
+        self,
+        *,
+        effect: str | None = None,
+        rgb_color: tuple[int, int, int] | None = None,
+        brightness: int | None = None,
+    ) -> None:
+        """Apply one HA request and publish only state from the lamp."""
+        async with self._io_lock:
+            current = self.data
+            if rgb_color is not None and brightness is None:
+                # A physical button can change the level between polls.
+                current = await self._async_read_state()
+            commands = build_turn_on_commands(
+                current=current,
+                effect=effect,
+                rgb_color=rgb_color,
+                brightness=brightness,
+            )
+            try:
+                await self.api.async_execute(commands)
+            except WiimWakeUpLightError:
+                # A failed second command does not undo the first command.
+                try:
+                    self.async_set_updated_data(await self._async_read_state())
+                except WiimWakeUpLightError:
+                    _LOGGER.debug("The lamp did not report its state after an error")
+                raise
 
-    @callback
-    def optimistic_power_off(self) -> WiimWakeUpLightState:
-        """Return current state with only power changed."""
-        return replace(self.data, is_on=False)
-
-    async def async_shutdown(self) -> None:
-        """Cancel command reconciliation and coordinator polling."""
-        if self._command_refresh_task is not None:
-            self._command_refresh_task.cancel()
-            self._command_refresh_task = None
-        await super().async_shutdown()
+            state = await self._async_read_state()
+            if not matches_commands(state, commands):
+                # Some responses precede the final hardware update. Retry only the read.
+                await asyncio.sleep(READBACK_RETRY_SECONDS)
+                state = await self._async_read_state()
+            self.async_set_updated_data(state)
+            if not matches_commands(state, commands):
+                raise WiimWakeUpLightCommandError(
+                    "The lamp reported a different state after the command"
+                )

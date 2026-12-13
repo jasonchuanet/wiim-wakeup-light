@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class WiimWakeUpLightState:
-    """Confirmed or temporarily optimistic lamp state."""
+    """Lamp state from HTTPS or a push event."""
 
     is_on: bool
     brightness_percent: int | None = None
@@ -45,4 +45,4 @@ class WiimWakeUpLightRuntimeData:
 
     coordinator: WiimWakeUpLightCoordinator
     description: WiimWakeUpLightDescription
-    subscription: WiimWakeUpLightSubscription
+    subscription: WiimWakeUpLightSubscription | None
