@@ -438,7 +438,10 @@ class WiimWakeUpLightApi:
         await self._async_post_command(f"setLightOn:{1 if is_on else 0}")
 
     async def async_set_brightness(self, percent: int) -> None:
-        """Set brightness using the lamp's GET command."""
+        """Use the power command for zero and the GET command for positive levels."""
+        if percent == 0:
+            await self.async_set_power(is_on=False)
+            return
         await self._async_get_command(f"setLightBrightness:{_clamp(percent, 1, 100)}")
 
     async def async_set_rgb(self, rgb_color: tuple[int, int, int]) -> None:

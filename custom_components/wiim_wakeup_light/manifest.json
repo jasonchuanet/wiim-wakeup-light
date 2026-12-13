@@ -2,6 +2,7 @@
   "domain": "wiim_wakeup_light",
   "name": "WiiM Wake-up Light",
   "after_dependencies": ["upnp", "wiim"],
+  "categories": ["lighting.bulbs_lamps"],
   "codeowners": ["@jasonchuanet"],
   "config_flow": true,
   "dependencies": ["network"],

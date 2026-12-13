@@ -9,6 +9,7 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_HOST
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+from homeassistant.util.network import is_host_valid
 
 from .api import (
     WiimWakeUpLightApi,
@@ -39,7 +40,7 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             host = _normalize_host(user_input[CONF_HOST])
-            if not _valid_host_input(host):
+            if not is_host_valid(host):
                 errors[CONF_HOST] = "invalid_host"
             else:
                 try:
@@ -73,6 +74,8 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Probe LinkPlay discovery and ignore unrelated audio products."""
         host = _normalize_host(discovery_info.host)
+        if not is_host_valid(host):
+            return self.async_abort(reason="cannot_connect")
         try:
             description = await self._async_probe(host)
         except WiimWakeUpLightUnsupportedDevice:
@@ -112,7 +115,7 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             host = _normalize_host(user_input[CONF_HOST])
-            if not _valid_host_input(host):
+            if not is_host_valid(host):
                 errors[CONF_HOST] = "invalid_host"
             else:
                 try:
@@ -148,9 +151,7 @@ class WiimWakeUpLightConfigFlow(ConfigFlow, domain=DOMAIN):
 
 def _normalize_host(host: str) -> str:
     """Normalize a manual or Zeroconf host value."""
-    return host.strip().strip("[]").removesuffix(".")
-
-
-def _valid_host_input(host: str) -> bool:
-    """Reject URLs and path-like values; the flow accepts a host only."""
-    return bool(host) and "://" not in host and "/" not in host and " " not in host
+    host = host.strip().removesuffix(".")
+    if host.startswith("[") and host.endswith("]"):
+        return host[1:-1]
+    return host

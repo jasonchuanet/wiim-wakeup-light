@@ -252,6 +252,15 @@ async def test_unknown_command_is_a_device_rejection() -> None:
         await api.async_set_rgb((1, 2, 3))
 
 
+async def test_direct_zero_percent_sends_power_off() -> None:
+    session = FakeSession('{"state":0}')
+    api = WiimWakeUpLightApi(session, "192.0.2.1")
+    await api.async_set_brightness(0)
+    assert len(session.requests) == 1
+    assert session.requests[0][0] == "POST"
+    assert session.requests[0][2]["data"] == "command=setLightOn:0"
+
+
 async def test_redirect_is_not_a_success(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(FakeResponse, "status", 302)
     session = FakeSession('{"state":0}')

@@ -21,6 +21,7 @@ from custom_components.wiim_wakeup_light.api import (
     parse_device_description,
     parse_light_state,
 )
+from custom_components.wiim_wakeup_light.config_flow import WiimWakeUpLightConfigFlow
 from custom_components.wiim_wakeup_light.const import (
     FALLBACK_POLL_INTERVAL,
     HTTP_POLL_INTERVAL,
@@ -281,3 +282,15 @@ async def test_entry_works_without_upnp(monkeypatch, lamp) -> None:
     with pytest.raises(ConfigEntryNotReady):
         await integration.async_setup_entry(hass, entry)
     assert lamp.calls[-1] == "getStatusEx"
+
+
+@pytest.mark.parametrize(
+    "host", ["https://lamp.local", "lamp.local:443", "lamp?command=x", "user@lamp"]
+)
+async def test_invalid_host_never_reaches_http_client(host, monkeypatch) -> None:
+    flow = WiimWakeUpLightConfigFlow()
+    probe = AsyncMock()
+    monkeypatch.setattr(flow, "_async_probe", probe)
+    result = await flow.async_step_user({"host": host})
+    assert result["errors"] == {"host": "invalid_host"}
+    probe.assert_not_called()
